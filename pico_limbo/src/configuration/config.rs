@@ -51,9 +51,6 @@ pub struct UpstreamConfig {
     /// when set, players are transferred here immediately instead of being
     /// held on the limbo. 0 = legacy behaviour (hold + deferred transfer).
     pub fallback_port: i32,
-    /// [Dynastia] Server-list description shown while the game server is
-    /// down, in legacy `§` format. Empty = keep the last cached description.
-    pub offline_motd: String,
     /// Spacing in milliseconds between deferred transfers when backend
     /// recovers. Prevents a thundering herd: N held players are drained at
     /// most `1000 / transfer_rate_slot_ms` per second. 0 disables the stagger
@@ -70,7 +67,6 @@ impl Default for UpstreamConfig {
             transfer_port: 0,
             retry_secs: 5,
             fallback_port: 0,
-            offline_motd: String::new(),
             transfer_rate_slot_ms: 200,
         }
     }

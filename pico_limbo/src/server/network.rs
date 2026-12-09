@@ -64,7 +64,6 @@ impl Server {
                 let handle = self.state.read().await.upstream_status_handle();
                 let alive = self.state.read().await.upstream_alive_handle();
                 let poll_secs = self.state.read().await.upstream_poll_secs();
-                let offline_motd = self.state.read().await.upstream_offline_motd().to_string();
 
                 // Load persisted cache from disk (survives VPS reboots).
                 // If we have a cached JSON from a previous run, assume the
@@ -94,7 +93,6 @@ impl Server {
                         handle,
                         alive,
                         poll_secs,
-                        offline_motd,
                         state_for_poller,
                     );
                 });
@@ -792,7 +790,6 @@ fn poll_upstream_status_thread(
     cache: std::sync::Arc<std::sync::RwLock<Option<String>>>,
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     poll_secs: u64,
-    offline_motd: String,
     server_state: std::sync::Arc<tokio::sync::RwLock<ServerState>>,
 ) {
     use std::sync::atomic::Ordering;
@@ -829,12 +826,11 @@ fn poll_upstream_status_thread(
                 eprintln!("[poller] fetch failed: {}", e);
                 alive.store(false, Ordering::Release);
                 if backend_was_up {
-                    // Backend just went down — zero the player count, drop the
-                    // stale player sample and show the offline MOTD. Only the
-                    // in-memory cache changes: the on-disk copy keeps the last
-                    // real status for the next restart.
+                    // Backend just went down — zero the player count and drop
+                    // the stale player sample. Only the in-memory cache
+                    // changes: the on-disk copy keeps the last real status.
                     if let Ok(mut c) = cache.write() {
-                        if let Some(offline) = c.as_deref().and_then(|j| offline_status(j, &offline_motd)) {
+                        if let Some(offline) = c.as_deref().and_then(offline_status) {
                             *c = Some(offline);
                         }
                     }
@@ -1105,16 +1101,13 @@ fn transfer_target(alive: bool, transfer_port: i32, fallback_port: i32) -> Optio
     }
 }
 
-/// [Dynastia] Status shown while the backend is down: 0 players online, no
-/// player sample, and `offline_motd` as description when set.
-fn offline_status(cached_json: &str, offline_motd: &str) -> Option<String> {
+/// [Dynastia] Status shown while the backend is down: the cached status with
+/// 0 players online and no player sample.
+fn offline_status(cached_json: &str) -> Option<String> {
     let mut status = serde_json::from_str::<serde_json::Value>(cached_json).ok()?;
     if let Some(players) = status.get_mut("players").and_then(|p| p.as_object_mut()) {
         players.insert("online".into(), 0.into());
         players.remove("sample");
-    }
-    if !offline_motd.is_empty() {
-        status["description"] = serde_json::json!({ "text": offline_motd });
     }
     serde_json::to_string(&status).ok()
 }
@@ -1143,7 +1136,7 @@ mod dynastia_tests {
 
     #[test]
     fn offline_zeroes_players_and_drops_sample() {
-        let v: serde_json::Value = serde_json::from_str(&offline_status(CACHED, "").unwrap()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&offline_status(CACHED).unwrap()).unwrap();
         assert_eq!(v["players"]["online"], 0);
         assert_eq!(v["players"]["max"], 250);
         assert!(v["players"].get("sample").is_none());
@@ -1152,14 +1145,7 @@ mod dynastia_tests {
     }
 
     #[test]
-    fn offline_motd_replaces_description() {
-        let v: serde_json::Value =
-            serde_json::from_str(&offline_status(CACHED, "§6Redémarrage en cours").unwrap()).unwrap();
-        assert_eq!(v["description"]["text"], "§6Redémarrage en cours");
-    }
-
-    #[test]
     fn offline_status_rejects_garbage() {
-        assert!(offline_status("not json", "x").is_none());
+        assert!(offline_status("not json").is_none());
     }
 }

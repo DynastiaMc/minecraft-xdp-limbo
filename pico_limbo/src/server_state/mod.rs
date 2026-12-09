@@ -136,7 +136,6 @@ pub struct ServerState {
     upstream_transfer_port: i32,
     upstream_retry_secs: u64,
     upstream_fallback_port: i32,
-    upstream_offline_motd: String,
     upstream_transfer_rate_slot_ms: u64,
     vg_min_protocol: i32,
     vg_max_protocol: i32,
@@ -310,7 +309,6 @@ impl ServerState {
     pub fn upstream_transfer_port(&self) -> i32 { self.upstream_transfer_port }
     pub fn upstream_retry_secs(&self) -> u64 { self.upstream_retry_secs }
     pub fn upstream_fallback_port(&self) -> i32 { self.upstream_fallback_port }
-    pub fn upstream_offline_motd(&self) -> &str { &self.upstream_offline_motd }
     pub fn upstream_transfer_rate_slot_ms(&self) -> u64 { self.upstream_transfer_rate_slot_ms }
 
     pub fn vg_min_protocol(&self) -> i32 { self.vg_min_protocol }
@@ -454,7 +452,6 @@ pub struct ServerStateBuilder {
     upstream_transfer_port: i32,
     upstream_retry_secs: u64,
     upstream_fallback_port: i32,
-    upstream_offline_motd: String,
     upstream_transfer_rate_slot_ms: u64,
     vg_min_protocol: i32,
     vg_max_protocol: i32,
@@ -758,7 +755,6 @@ impl ServerStateBuilder {
         self.upstream_transfer_port = cfg.transfer_port;
         self.upstream_retry_secs = cfg.retry_secs;
         self.upstream_fallback_port = cfg.fallback_port;
-        self.upstream_offline_motd = cfg.offline_motd.clone();
         self.upstream_transfer_rate_slot_ms = cfg.transfer_rate_slot_ms;
         self
     }
@@ -820,7 +816,6 @@ impl ServerStateBuilder {
             upstream_transfer_port: self.upstream_transfer_port,
             upstream_retry_secs: self.upstream_retry_secs,
             upstream_fallback_port: self.upstream_fallback_port,
-            upstream_offline_motd: self.upstream_offline_motd,
             upstream_transfer_rate_slot_ms: self.upstream_transfer_rate_slot_ms,
             vg_min_protocol: self.vg_min_protocol,
             vg_max_protocol: self.vg_max_protocol,
