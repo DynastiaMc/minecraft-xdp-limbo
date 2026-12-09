@@ -64,6 +64,7 @@ impl Server {
                 let handle = self.state.read().await.upstream_status_handle();
                 let alive = self.state.read().await.upstream_alive_handle();
                 let poll_secs = self.state.read().await.upstream_poll_secs();
+                let offline_motd = self.state.read().await.upstream_offline_motd().to_string();
 
                 // Load persisted cache from disk (survives VPS reboots).
                 // If we have a cached JSON from a previous run, assume the
@@ -93,6 +94,7 @@ impl Server {
                         handle,
                         alive,
                         poll_secs,
+                        offline_motd,
                         state_for_poller,
                     );
                 });
@@ -366,11 +368,12 @@ async fn on_enter_play(
     // Transfer packet. The BPF `game_validated` write is done at the
     // actual transfer point (not at login), so held players don't occupy a
     // whitelist slot while they're still on the limbo.
-    let (transfer_host, transfer_port, retry_secs, slot_ms) = {
+    let (transfer_host, transfer_port, fallback_port, retry_secs, slot_ms) = {
         let ss = server_state.read().await;
         (
             ss.upstream_transfer_host().to_string(),
             ss.upstream_transfer_port(),
+            ss.upstream_fallback_port(),
             ss.upstream_retry_secs(),
             ss.upstream_transfer_rate_slot_ms(),
         )
@@ -385,9 +388,12 @@ async fn on_enter_play(
             _ => None,
         };
 
-        // Read the live upstream flag (set by the poller thread).
-        if server_state.read().await.upstream_alive() {
-            // Happy path: backend reachable, transfer immediately.
+        // Read the live upstream flag (set by the poller thread) and pick
+        // the destination: the backend when it is up, otherwise the
+        // fallback waiting room if one is configured.
+        let alive = server_state.read().await.upstream_alive();
+        if let Some(target_port) = transfer_target(alive, transfer_port, fallback_port) {
+            // Immediate transfer — the gate never keeps the player.
             if let Some(ipv4) = ipv4_opt {
                 let ip_u32 = u32::from_le_bytes(ipv4.octets());
                 match write_game_validated(ip_u32) {
@@ -407,16 +413,17 @@ async fn on_enter_play(
             let transfer_start = std::time::Instant::now();
             let pkt = TransferPacket {
                 host: token_host.clone(),
-                port: transfer_port.into(),
+                port: target_port.into(),
             };
             if let Ok(raw) = PacketRegistry::Transfer(pkt).encode_packet(pv) {
                 let _ = client_data.write_packet(raw).await;
                 info!(
-                    "Transferred {} to {}:{} in {}ms",
+                    "Transferred {} to {}:{} in {}ms{}",
                     username,
                     token_host,
-                    transfer_port,
-                    transfer_start.elapsed().as_millis()
+                    target_port,
+                    transfer_start.elapsed().as_millis(),
+                    if alive { "" } else { " (backend down, fallback)" }
                 );
             }
             // [Dynastia] After sending the Transfer packet the vanilla client
@@ -434,7 +441,8 @@ async fn on_enter_play(
             return Err(PacketProcessingError::Disconnected);
         }
 
-        // Backend down — hold on limbo + spawn deferred transfer task.
+        // Backend down and no fallback — hold on limbo + spawn deferred
+        // transfer task (legacy behaviour, `fallback_port = 0`).
         let retry = std::time::Duration::from_secs(retry_secs.max(1));
         info!(
             "{} holding on limbo: backend down, will retry every {}s",
@@ -784,6 +792,7 @@ fn poll_upstream_status_thread(
     cache: std::sync::Arc<std::sync::RwLock<Option<String>>>,
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     poll_secs: u64,
+    offline_motd: String,
     server_state: std::sync::Arc<tokio::sync::RwLock<ServerState>>,
 ) {
     use std::sync::atomic::Ordering;
@@ -820,20 +829,13 @@ fn poll_upstream_status_thread(
                 eprintln!("[poller] fetch failed: {}", e);
                 alive.store(false, Ordering::Release);
                 if backend_was_up {
-                    // Backend just went down — zero the player count in cache
+                    // Backend just went down — zero the player count, drop the
+                    // stale player sample and show the offline MOTD. Only the
+                    // in-memory cache changes: the on-disk copy keeps the last
+                    // real status for the next restart.
                     if let Ok(mut c) = cache.write() {
-                        if let Some(ref cached_json) = *c {
-                            if let Ok(mut status) =
-                                serde_json::from_str::<serde_json::Value>(cached_json)
-                            {
-                                if let Some(players) = status.get_mut("players") {
-                                    players["online"] = serde_json::Value::Number(0.into());
-                                }
-                                *c = Some(
-                                    serde_json::to_string(&status)
-                                        .unwrap_or_else(|_| cached_json.clone()),
-                                );
-                            }
+                        if let Some(offline) = c.as_deref().and_then(|j| offline_status(j, &offline_motd)) {
+                            *c = Some(offline);
                         }
                     }
                     eprintln!("[poller] Backend down — player count zeroed");
@@ -1089,4 +1091,75 @@ fn generate_token() -> u32 {
     x ^= x << 25;
     x ^= x >> 27;
     (x.wrapping_mul(0x2545F4914F6CDD1D) >> 32) as u32
+}
+
+/// [Dynastia] Transfer destination for a player who just reached Play.
+/// `Some(port)` = transfer now; `None` = hold on the limbo (legacy mode).
+fn transfer_target(alive: bool, transfer_port: i32, fallback_port: i32) -> Option<i32> {
+    if alive {
+        Some(transfer_port)
+    } else if fallback_port > 0 {
+        Some(fallback_port)
+    } else {
+        None
+    }
+}
+
+/// [Dynastia] Status shown while the backend is down: 0 players online, no
+/// player sample, and `offline_motd` as description when set.
+fn offline_status(cached_json: &str, offline_motd: &str) -> Option<String> {
+    let mut status = serde_json::from_str::<serde_json::Value>(cached_json).ok()?;
+    if let Some(players) = status.get_mut("players").and_then(|p| p.as_object_mut()) {
+        players.insert("online".into(), 0.into());
+        players.remove("sample");
+    }
+    if !offline_motd.is_empty() {
+        status["description"] = serde_json::json!({ "text": offline_motd });
+    }
+    serde_json::to_string(&status).ok()
+}
+
+#[cfg(test)]
+mod dynastia_tests {
+    use super::{offline_status, transfer_target};
+
+    #[test]
+    fn alive_goes_to_backend() {
+        assert_eq!(transfer_target(true, 25567, 25566), Some(25567));
+        assert_eq!(transfer_target(true, 25567, 0), Some(25567));
+    }
+
+    #[test]
+    fn down_goes_to_fallback_when_set() {
+        assert_eq!(transfer_target(false, 25567, 25566), Some(25566));
+    }
+
+    #[test]
+    fn down_without_fallback_holds() {
+        assert_eq!(transfer_target(false, 25567, 0), None);
+    }
+
+    const CACHED: &str = r#"{"version":{"name":"26.3","protocol":777},"players":{"max":250,"online":42,"sample":[{"name":"Natip","id":"00000000-0000-0000-0000-000000000000"}]},"description":{"text":"DYNASTIA"},"favicon":"data:image/png;base64,AAAA"}"#;
+
+    #[test]
+    fn offline_zeroes_players_and_drops_sample() {
+        let v: serde_json::Value = serde_json::from_str(&offline_status(CACHED, "").unwrap()).unwrap();
+        assert_eq!(v["players"]["online"], 0);
+        assert_eq!(v["players"]["max"], 250);
+        assert!(v["players"].get("sample").is_none());
+        assert_eq!(v["description"]["text"], "DYNASTIA");
+        assert_eq!(v["favicon"], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn offline_motd_replaces_description() {
+        let v: serde_json::Value =
+            serde_json::from_str(&offline_status(CACHED, "§6Redémarrage en cours").unwrap()).unwrap();
+        assert_eq!(v["description"]["text"], "§6Redémarrage en cours");
+    }
+
+    #[test]
+    fn offline_status_rejects_garbage() {
+        assert!(offline_status("not json", "x").is_none());
+    }
 }
