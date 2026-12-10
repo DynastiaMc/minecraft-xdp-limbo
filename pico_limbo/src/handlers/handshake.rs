@@ -21,6 +21,9 @@ impl PacketHandler for HandshakePacket {
         let protocol_version = self.get_protocol(server_state.allow_unsupported_versions());
         debug!("Client requested protocol version {}", protocol_version);
         client_state.set_protocol_version(protocol_version);
+        // [Dynastia] Remember whether this connection targets the dev server:
+        // the status reply and the post-login transfer depend on it.
+        client_state.set_dev_route(server_state.is_dev_host(&self.hostname));
 
         self.get_next_state().map_or_else(
             |err| {

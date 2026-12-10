@@ -21,7 +21,13 @@ impl PacketHandler for StatusRequestPacket {
         //     (e.g. "1.21.2") instead of the backend's native string.
         //  2. If the client's protocol is in range, echo it in version.protocol
         //     so their client shows green bars (ViaVersion trick).
-        let packet = if let Some(cached_json) = server_state.cached_upstream_status() {
+        // [Dynastia] A dev-route handshake gets the dev server's status.
+        let cached = if client_state.dev_route() {
+            server_state.cached_dev_status()
+        } else {
+            server_state.cached_upstream_status()
+        };
+        let packet = if let Some(cached_json) = cached {
             let client_proto = client_state.protocol_version().version_number();
             if let Ok(mut status) = serde_json::from_str::<serde_json::Value>(&cached_json) {
                 // Replace version.name with the configured range so the server

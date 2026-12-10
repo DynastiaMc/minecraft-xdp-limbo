@@ -99,6 +99,16 @@ impl Server {
             }
         }
 
+        // [Dynastia] Dev server status poller (server list for the dev hostnames).
+        {
+            let dev_addr = self.state.read().await.dev_status_addr().to_string();
+            if !dev_addr.is_empty() {
+                let handle = self.state.read().await.dev_status_handle();
+                let poll_secs = self.state.read().await.upstream_poll_secs();
+                std::thread::spawn(move || poll_dev_status_thread(dev_addr, handle, poll_secs));
+            }
+        }
+
         loop {
             tokio::select! {
                  accept_result = listener.accept() => {
@@ -357,6 +367,12 @@ async fn on_enter_play(
         protocol_version.humanize()
     );
     info!("{} joined the game", username);
+
+    // [Dynastia] Dev route: only IPs in the dev_validated map go on to the dev
+    // server (the XDP dev wall checks the same map); everyone else is kicked.
+    if client_data.client().await.dev_route() {
+        return dev_route_transfer(addr, client_data, server_state, &username).await;
+    }
 
 // --- Dynastia XDP patch: auto-transfer to backend with upstream health check ---
     // If the backend is reachable, transfer immediately (happy path).
@@ -1087,6 +1103,133 @@ fn generate_token() -> u32 {
     x ^= x << 25;
     x ^= x >> 27;
     (x.wrapping_mul(0x2545F4914F6CDD1D) >> 32) as u32
+}
+
+/// [Dynastia] Dev route: transfer an allowed player to the dev game port, kick
+/// anyone else. No token and no `game_validated` write: the dev wall in the XDP
+/// only trusts the `dev_validated` map, so production access never opens it.
+async fn dev_route_transfer(
+    addr: SocketAddr,
+    client_data: &ClientData,
+    server_state: &Arc<RwLock<ServerState>>,
+    username: &str,
+) -> Result<(), PacketProcessingError> {
+    let (host, port, denied) = {
+        let ss = server_state.read().await;
+        (
+            ss.upstream_transfer_host().to_string(),
+            ss.dev_transfer_port(),
+            ss.dev_denied_message().to_string(),
+        )
+    };
+    let allowed = match addr.ip() {
+        std::net::IpAddr::V4(v4) => dev_ip_allowed(u32::from_le_bytes(v4.octets())),
+        std::net::IpAddr::V6(_) => false,
+    };
+    if port <= 0 || !allowed {
+        info!("{} denied on the dev route ({})", username, addr.ip());
+        kick_client(client_data, denied).await?;
+        return Err(PacketProcessingError::Disconnected);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let pv = client_data.protocol_version().await;
+    let pkt = TransferPacket {
+        host: host.clone(),
+        port: port.into(),
+    };
+    if let Ok(raw) = PacketRegistry::Transfer(pkt).encode_packet(pv) {
+        let _ = client_data.write_packet(raw).await;
+        info!("Transferred {} to the dev server {}:{}", username, host, port);
+    }
+    Err(PacketProcessingError::Disconnected)
+}
+
+/// [Dynastia] Is this IP in the pinned `dev_validated` map? A missing map (no
+/// dev wall loaded) means no access.
+fn dev_ip_allowed(ip: u32) -> bool {
+    use std::os::unix::io::RawFd;
+    let path = std::ffi::CString::new("/sys/fs/bpf/dev_validated").unwrap();
+    #[repr(C)]
+    struct BpfAttrObjGet {
+        pathname: u64,
+        bpf_fd: u32,
+        file_flags: u32,
+    }
+    let mut attr = BpfAttrObjGet {
+        pathname: path.as_ptr() as u64,
+        bpf_fd: 0,
+        file_flags: 0,
+    };
+    let fd: RawFd = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            7i32, // BPF_OBJ_GET
+            &mut attr as *mut _ as *mut libc::c_void,
+            std::mem::size_of::<BpfAttrObjGet>(),
+        )
+    } as RawFd;
+    if fd < 0 {
+        return false;
+    }
+    #[repr(C)]
+    struct BpfAttrMapElem {
+        map_fd: u32,
+        _pad: u32,
+        key: u64,
+        value_or_next: u64,
+        flags: u64,
+    }
+    let key = ip;
+    let mut value: u64 = 0;
+    let mut lookup_attr = BpfAttrMapElem {
+        map_fd: fd as u32,
+        _pad: 0,
+        key: &key as *const u32 as u64,
+        value_or_next: &mut value as *mut u64 as u64,
+        flags: 0,
+    };
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            1i32, // BPF_MAP_LOOKUP_ELEM
+            &mut lookup_attr as *mut _ as *mut libc::c_void,
+            std::mem::size_of::<BpfAttrMapElem>(),
+        )
+    };
+    unsafe { libc::close(fd) };
+    ret == 0
+}
+
+/// [Dynastia] Polls the dev server's status for the dev hostnames' server list.
+/// Same cache semantics as the upstream poller, without touching `upstream_alive`.
+fn poll_dev_status_thread(
+    addr: String,
+    cache: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    poll_secs: u64,
+) {
+    let poll_secs = poll_secs.max(1);
+    let mut was_up = false;
+    loop {
+        match fetch_upstream_status_blocking(&addr) {
+            Ok(json) => {
+                if let Ok(mut c) = cache.write() {
+                    *c = Some(json);
+                }
+                was_up = true;
+            }
+            Err(_) => {
+                if was_up {
+                    if let Ok(mut c) = cache.write() {
+                        if let Some(offline) = c.as_deref().and_then(offline_status) {
+                            *c = Some(offline);
+                        }
+                    }
+                    was_up = false;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(poll_secs));
+    }
 }
 
 /// [Dynastia] Transfer destination for a player who just reached Play.

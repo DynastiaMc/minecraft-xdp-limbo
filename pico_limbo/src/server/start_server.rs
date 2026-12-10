@@ -152,6 +152,7 @@ fn build_state(cfg: Config) -> Result<ServerState, ServerStateBuilderError> {
         .set_fly(&cfg.fly)
         .set_accept_transfers(cfg.accept_transfers)
         .set_upstream(&cfg.upstream)
+        .set_dev_route(&cfg.dev)
         .set_version_gate(&cfg.version_gate)
         .server_commands(cfg.commands);
 

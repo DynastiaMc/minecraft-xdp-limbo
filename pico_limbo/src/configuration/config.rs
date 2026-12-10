@@ -72,6 +72,37 @@ impl Default for UpstreamConfig {
     }
 }
 
+/// [Dynastia] Dev server route. A handshake whose hostname is one of `hosts`
+/// is answered with the dev server's status and, once in Play, transferred
+/// to `transfer_port` on the upstream `transfer_host` — but only if the
+/// player's IP is in the pinned `dev_validated` BPF map (filled by the XDP
+/// loader for dev members verified on the production server). Anyone else is
+/// kicked with `denied_message`. The dev game port behind the XDP only
+/// accepts those IPs, so the dev server's own address is never handed out.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevRouteConfig {
+    /// Handshake hostnames routed to the dev server. Empty = route disabled.
+    pub hosts: Vec<String>,
+    /// Address polled for the dev server's status (MOTD, players, icon).
+    pub status_addr: String,
+    /// Port sent in the Transfer packet. 0 = route disabled.
+    pub transfer_port: i32,
+    /// Kick message for a player whose IP is not allowed on the dev server.
+    pub denied_message: String,
+}
+
+impl Default for DevRouteConfig {
+    fn default() -> Self {
+        Self {
+            hosts: Vec::new(),
+            status_addr: String::new(),
+            transfer_port: 0,
+            denied_message: "Dev server access is not enabled for your connection.".into(),
+        }
+    }
+}
+
 /// Version gate: only players within the accepted protocol range can join.
 ///
 /// Display info (version name/protocol shown in server list and kick messages)
@@ -158,6 +189,8 @@ pub struct Config {
     pub version_gate: VersionGateConfig,
 
     pub upstream: UpstreamConfig,
+
+    pub dev: DevRouteConfig,
 }
 
 impl Default for Config {
@@ -184,6 +217,7 @@ impl Default for Config {
             commands: CommandsConfig::default(),
             version_gate: VersionGateConfig::default(),
             upstream: UpstreamConfig::default(),
+            dev: DevRouteConfig::default(),
         }
     }
 }

@@ -136,12 +136,18 @@ pub struct ServerState {
     upstream_transfer_port: i32,
     upstream_retry_secs: u64,
     upstream_fallback_port: i32,
+    dev_hosts: Vec<String>,
+    dev_status_addr: String,
+    dev_transfer_port: i32,
+    dev_denied_message: String,
     upstream_transfer_rate_slot_ms: u64,
     vg_min_protocol: i32,
     vg_max_protocol: i32,
     vg_kick_message: String,
     /// Cached JSON status response from the upstream game server (polled periodically).
     cached_upstream_status: Arc<std::sync::RwLock<Option<String>>>,
+    /// [Dynastia] Cached JSON status of the dev server (polled when `dev.status_addr` is set).
+    cached_dev_status: Arc<std::sync::RwLock<Option<String>>>,
     /// [Dynastia] Live flag: true when the last upstream poll succeeded.
     /// Read by the transfer decision in `process_packet` to decide whether to
     /// transfer the player immediately (alive) or hold them on the limbo and
@@ -309,6 +315,17 @@ impl ServerState {
     pub fn upstream_transfer_port(&self) -> i32 { self.upstream_transfer_port }
     pub fn upstream_retry_secs(&self) -> u64 { self.upstream_retry_secs }
     pub fn upstream_fallback_port(&self) -> i32 { self.upstream_fallback_port }
+    pub fn dev_status_addr(&self) -> &str { &self.dev_status_addr }
+    pub fn dev_transfer_port(&self) -> i32 { self.dev_transfer_port }
+    pub fn dev_denied_message(&self) -> &str { &self.dev_denied_message }
+    pub fn cached_dev_status(&self) -> Option<String> { self.cached_dev_status.read().ok()?.clone() }
+    pub fn dev_status_handle(&self) -> Arc<std::sync::RwLock<Option<String>>> { self.cached_dev_status.clone() }
+    /// [Dynastia] True when a handshake hostname targets the dev server. Drops
+    /// a Forge/FML suffix and a trailing dot, case-insensitive.
+    pub fn is_dev_host(&self, hostname: &str) -> bool {
+        let host = normalize_host(hostname);
+        !host.is_empty() && self.dev_hosts.contains(&host)
+    }
     pub fn upstream_transfer_rate_slot_ms(&self) -> u64 { self.upstream_transfer_rate_slot_ms }
 
     pub fn vg_min_protocol(&self) -> i32 { self.vg_min_protocol }
@@ -452,6 +469,10 @@ pub struct ServerStateBuilder {
     upstream_transfer_port: i32,
     upstream_retry_secs: u64,
     upstream_fallback_port: i32,
+    dev_hosts: Vec<String>,
+    dev_status_addr: String,
+    dev_transfer_port: i32,
+    dev_denied_message: String,
     upstream_transfer_rate_slot_ms: u64,
     vg_min_protocol: i32,
     vg_max_protocol: i32,
@@ -759,6 +780,14 @@ impl ServerStateBuilder {
         self
     }
 
+    pub fn set_dev_route(&mut self, cfg: &crate::configuration::config::DevRouteConfig) -> &mut Self {
+        self.dev_hosts = cfg.hosts.iter().map(|h| normalize_host(h)).collect();
+        self.dev_status_addr.clone_from(&cfg.status_addr);
+        self.dev_transfer_port = cfg.transfer_port;
+        self.dev_denied_message.clone_from(&cfg.denied_message);
+        self
+    }
+
     pub fn set_version_gate(&mut self, cfg: &crate::configuration::config::VersionGateConfig) -> &mut Self {
         self.vg_min_protocol = cfg.min_protocol;
         self.vg_max_protocol = cfg.max_protocol;
@@ -816,11 +845,16 @@ impl ServerStateBuilder {
             upstream_transfer_port: self.upstream_transfer_port,
             upstream_retry_secs: self.upstream_retry_secs,
             upstream_fallback_port: self.upstream_fallback_port,
+            dev_hosts: self.dev_hosts,
+            dev_status_addr: self.dev_status_addr,
+            dev_transfer_port: self.dev_transfer_port,
+            dev_denied_message: self.dev_denied_message,
             upstream_transfer_rate_slot_ms: self.upstream_transfer_rate_slot_ms,
             vg_min_protocol: self.vg_min_protocol,
             vg_max_protocol: self.vg_max_protocol,
             vg_kick_message: if self.vg_kick_message.is_empty() { "This server accepts Minecraft <version> only.".into() } else { self.vg_kick_message },
             cached_upstream_status: Arc::new(std::sync::RwLock::new(None)),
+            cached_dev_status: Arc::new(std::sync::RwLock::new(None)),
             upstream_alive: Arc::new(AtomicBool::new(false)),
             transfer_slot_cursor: Arc::new(std::sync::Mutex::new(None)),
             keep_alive_interval_secs: self.keep_alive_interval_secs.unwrap_or(15),
@@ -857,4 +891,32 @@ where
     let elapsed = start.elapsed();
     debug!("Time elapsed: {}", format_duration(elapsed));
     result
+}
+
+/// [Dynastia] Handshake hostname as compared against the dev route's hosts:
+/// before any Forge/FML `\0` suffix, without a trailing dot, lowercase.
+pub fn normalize_host(hostname: &str) -> String {
+    hostname
+        .split('\0')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod dev_route_tests {
+    use super::normalize_host;
+
+    #[test]
+    fn normalizes_case_dot_and_forge_suffix() {
+        assert_eq!(normalize_host("Dev.Dynastia.FR."), "dev.dynastia.fr");
+        assert_eq!(normalize_host("dev.vps-c.play.dynastia.fr\0FML3\0"), "dev.vps-c.play.dynastia.fr");
+        assert_eq!(normalize_host(""), "");
+    }
+
+    #[test]
+    fn production_host_is_not_dev() {
+        assert_ne!(normalize_host("play.dynastia.fr"), "dev.dynastia.fr");
+    }
 }

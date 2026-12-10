@@ -24,6 +24,7 @@ impl Default for ClientState {
             is_flight_allowed: false,
             is_flying: false,
             flying_speed: 0.05,
+            dev_route: false,
         }
     }
 }
@@ -40,10 +41,22 @@ pub struct ClientState {
     is_flight_allowed: bool,
     is_flying: bool,
     flying_speed: f32,
+    /// [Dynastia] The handshake targeted the dev server (see `DevRouteConfig`).
+    dev_route: bool,
 }
 
 impl ClientState {
     const ANONYMOUS: &'static str = "Anonymous";
+
+    // [Dynastia] Dev route
+
+    pub const fn set_dev_route(&mut self, dev: bool) {
+        self.dev_route = dev;
+    }
+
+    pub const fn dev_route(&self) -> bool {
+        self.dev_route
+    }
 
     // Kick
 
